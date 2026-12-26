@@ -212,3 +212,23 @@ async def test_connection_url_property():
     # Change the URL
     db_pool.connection_url = "postgresql://newuser:newpass@otherhost/otherdb"
     assert db_pool.connection_url == "postgresql://newuser:newpass@otherhost/otherdb"
+
+
+@pytest.mark.asyncio
+async def test_pool_connect_sets_default_connect_timeout(mock_pool):
+    """Unreachable hosts must fail via connect_timeout instead of hanging until the query timer."""
+    with patch("postgres_mcp.sql.sql_driver.AsyncConnectionPool", return_value=mock_pool) as pool_cls:
+        db_pool = DbConnPool("postgresql://user:pass@localhost/db")
+        with pytest.raises(ValueError, match="Connection attempt failed"):
+            await db_pool.pool_connect()
+    assert pool_cls.call_args.kwargs["kwargs"]["connect_timeout"] == 10
+
+
+@pytest.mark.asyncio
+async def test_pool_connect_keeps_uri_connect_timeout(mock_pool):
+    """An explicit URI connect_timeout must not be overwritten by the default."""
+    with patch("postgres_mcp.sql.sql_driver.AsyncConnectionPool", return_value=mock_pool) as pool_cls:
+        db_pool = DbConnPool("postgresql://user:pass@localhost/db?connect_timeout=3")
+        with pytest.raises(ValueError, match="Connection attempt failed"):
+            await db_pool.pool_connect()
+    assert "connect_timeout" not in pool_cls.call_args.kwargs["kwargs"]

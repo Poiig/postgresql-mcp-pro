@@ -48,6 +48,11 @@ _SETTINGS_WHITELIST = (
     "autovacuum_vacuum_cost_delay",
     "autovacuum_vacuum_cost_limit",
     "autovacuum_work_mem",
+    "statement_timeout",
+    "lock_timeout",
+    "idle_in_transaction_session_timeout",
+    "idle_session_timeout",
+    "transaction_timeout",
 )
 
 
@@ -541,16 +546,16 @@ class OpsInsights:
     async def list_active_queries(
         self,
         min_duration_seconds: float = 0,
-        mode: Literal["running", "waiting", "all"] = "running",
+        mode: Literal["running", "waiting", "all"] = "all",
         limit: int = 50,
     ) -> dict[str, Any]:
         """Current activity snapshot from pg_stat_activity (current database)."""
         lim = max(1, min(int(limit), 200))
         where = ["pid <> pg_backend_pid()", "datname = current_database()", "state IS NOT NULL"]
         params: list[Any] = []
+        # running keeps lock-waiting active backends; idle in transaction is only visible in all/waiting.
         if mode == "running":
             where.append("state = 'active'")
-            where.append("wait_event IS NULL")
         elif mode == "waiting":
             where.append("wait_event IS NOT NULL")
         if min_duration_seconds and min_duration_seconds > 0:

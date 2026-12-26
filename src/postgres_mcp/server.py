@@ -740,13 +740,13 @@ async def list_settings(
 
 
 @mcp.tool(
-    description="Current activity snapshot from pg_stat_activity (running, waiting, or all)",
+    description="Current activity snapshot from pg_stat_activity (running, waiting, or all; default all)",
     annotations=ToolAnnotations(title="List Active Queries", readOnlyHint=True),
 )
 @validate_call
 async def list_active_queries(
     min_duration_seconds: float = Field(description="Minimum query age in seconds", default=0),
-    mode: Literal["running", "waiting", "all"] = Field(description="Session filter", default="running"),
+    mode: Literal["running", "waiting", "all"] = Field(description="Session filter; default all includes idle in transaction", default="all"),
     limit: int = Field(description="Max sessions", default=50),
 ) -> ResponseType:
     try:

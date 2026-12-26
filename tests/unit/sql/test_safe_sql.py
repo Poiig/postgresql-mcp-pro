@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from unittest.mock import call
@@ -7,6 +8,7 @@ import pytest_asyncio
 from psycopg.sql import SQL
 from psycopg.sql import Literal
 
+from postgres_mcp.sql import DbConnPool
 from postgres_mcp.sql import SafeSqlDriver
 from postgres_mcp.sql import SqlDriver
 
@@ -812,3 +814,32 @@ async def test_ts_stat_and_ts_rewrite_blocked(safe_driver):
     for query in ("SELECT ts_stat('SELECT 1')", "SELECT ts_rewrite('a'::tsquery, 'SELECT 1')"):
         with pytest.raises(ValueError, match="Error validating query"):
             await safe_driver.execute_query(query)
+
+
+@pytest.mark.asyncio
+async def test_restricted_connection_failure_is_not_reported_as_query_timeout():
+    """Unreachable databases must surface as connection errors, not the 30s query timer."""
+    sql_driver = Mock(spec=SqlDriver)
+    sql_driver.conn = Mock(spec=DbConnPool)
+    sql_driver.conn.pool_connect = AsyncMock(side_effect=ValueError("Connection attempt failed: timeout expired"))
+    sql_driver.execute_query = AsyncMock()
+    driver = SafeSqlDriver(sql_driver, timeout=0.05)
+    with pytest.raises(ValueError, match="Connection attempt failed"):
+        await driver.execute_query("SELECT 1")
+    sql_driver.execute_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restricted_slow_query_still_times_out():
+    """A connected but slow query still uses the restricted-mode query timer."""
+
+    async def slow(*_args, **_kwargs):
+        await asyncio.sleep(1)
+        return []
+
+    sql_driver = Mock(spec=SqlDriver)
+    sql_driver.conn = None
+    sql_driver.execute_query = AsyncMock(side_effect=slow)
+    driver = SafeSqlDriver(sql_driver, timeout=0.05)
+    with pytest.raises(ValueError, match="timed out"):
+        await driver.execute_query("SELECT 1")

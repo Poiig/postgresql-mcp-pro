@@ -273,6 +273,10 @@ class DbConnPool:
             # min_size=0: idle server holds zero connections so orphaned processes
             # cannot pin the role's connection limit. max_idle reaps unused
             # connections; reset drops session GUCs / HypoPG leftovers.
+            conn_kwargs = dict(POOLED_CONNECTION_KWARGS)
+            # 10s: unreachable TCP must fail before restricted mode's 30s query timer labels it a slow query.
+            if "connect_timeout" not in url:
+                conn_kwargs["connect_timeout"] = 10
             self.pool = AsyncConnectionPool(
                 conninfo=url,
                 min_size=0,
@@ -282,7 +286,7 @@ class DbConnPool:
                 configure=configure_pooled_connection,
                 reset=reset_pooled_connection,
                 # DISCARD ALL (and many poolers) break psycopg prepared statements
-                kwargs=dict(POOLED_CONNECTION_KWARGS),
+                kwargs=conn_kwargs,
             )
 
             # Open the pool explicitly

@@ -206,7 +206,9 @@ async def check_hypopg_installation_status(sql_driver: SqlDriver, message_type: 
         if message_type == "markdown":
             return False, (
                 "The **hypopg** extension is required to test hypothetical indexes, but it is not currently installed.\n\n"
-                "You can ask me to install 'hypopg' using the 'execute_query' tool.\n\n"
+                "Install it with `CREATE EXTENSION hypopg` via the `execute_sql` tool, and only when the server is "
+                "running `--access-mode=unrestricted`. Default restricted mode executes SQL in a read-only transaction, "
+                "so `CREATE EXTENSION` fails there. The database role also needs permission to create extensions.\n\n"
                 "**Is it safe?** Installing 'hypopg' is generally safe and a standard practice for index testing. "
                 "It adds a virtual layer that simulates indexes without actually creating them in the database. "
                 "It requires database privileges (often superuser) to install.\n\n"
@@ -217,7 +219,9 @@ async def check_hypopg_installation_status(sql_driver: SqlDriver, message_type: 
         else:
             return False, (
                 "The hypopg extension is required to test hypothetical indexes, but it is not currently installed.\n"
-                "You can ask me to install it using the 'execute_query' tool.\n"
+                "Install it with CREATE EXTENSION hypopg via the execute_sql tool, and only in --access-mode=unrestricted. "
+                "Default restricted mode is read-only, so CREATE EXTENSION fails there. "
+                "The database role also needs permission to create extensions.\n"
                 "It is generally safe to install and allows testing indexes without creating them."
             )
 

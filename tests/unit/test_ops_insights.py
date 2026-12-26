@@ -24,6 +24,8 @@ async def test_list_settings_rejects_names_outside_whitelist():
     data = await OpsInsights(driver).list_settings(names=["totally_fake_setting"])
     assert data["error"] == "no_allowed_names"
     assert "shared_buffers" in data["whitelist"]
+    assert "idle_in_transaction_session_timeout" in data["whitelist"]
+    assert "statement_timeout" in data["whitelist"]
     driver.execute_query.assert_not_awaited()
 
 
@@ -109,8 +111,25 @@ async def test_list_active_queries_builds_running_filter():
     with patch.object(SafeSqlDriver, "execute_param_query", new=AsyncMock(side_effect=capture)):
         await OpsInsights(driver).list_active_queries(mode="running", min_duration_seconds=1.5, limit=10)
     assert "state = 'active'" in captured["query"]
-    assert "wait_event IS NULL" in captured["query"]
+    assert "wait_event IS NULL" not in captured["query"]
     assert captured["params"] == [1.5, 10]
+
+
+@pytest.mark.asyncio
+async def test_list_active_queries_default_includes_idle_sessions():
+    driver = MagicMock()
+    captured: dict[str, Any] = {}
+
+    async def capture(sql_driver, query, params=None):
+        captured["query"] = query
+        captured["params"] = params
+        return []
+
+    with patch.object(SafeSqlDriver, "execute_param_query", new=AsyncMock(side_effect=capture)):
+        data = await OpsInsights(driver).list_active_queries()
+    assert data["filters"]["mode"] == "all"
+    assert "state = 'active'" not in captured["query"]
+    assert "wait_event IS NULL" not in captured["query"]
 
 
 def test_facts_summary_marks_stale_stats():

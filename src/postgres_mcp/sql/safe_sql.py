@@ -82,6 +82,7 @@ from psycopg.sql import Composable
 from psycopg.sql import Literal
 from typing_extensions import LiteralString
 
+from .sql_driver import DbConnPool
 from .sql_driver import SqlDriver
 
 logger = logging.getLogger(__name__)
@@ -1093,6 +1094,11 @@ class SafeSqlDriver(SqlDriver):
         """Execute a query after validating it is safe"""
         names = self._validate(query)
         row_cap = self.max_rows if max_rows is None else max_rows
+
+        # Connect outside the query timer so a dead host is reported as a connection failure, not a slow query.
+        conn = getattr(self.sql_driver, "conn", None)
+        if self.timeout and isinstance(conn, DbConnPool):
+            await conn.pool_connect()
 
         # NOTE: Always force readonly=True in SafeSqlDriver regardless of what was passed
         if self.timeout:
