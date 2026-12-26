@@ -66,6 +66,8 @@ db_connection = DbConnPool()
 current_access_mode = AccessMode.RESTRICTED
 # Restricted-mode row cap; None means unlimited (unrestricted mode)
 current_max_rows: int | None = 1000
+# Restricted-mode query timer in seconds; unrestricted mode does not apply it
+current_timeout: float = 60
 shutdown_in_progress = False
 
 
@@ -88,8 +90,8 @@ async def get_sql_driver() -> Union[SqlDriver, SafeSqlDriver]:
 
     if current_access_mode == AccessMode.RESTRICTED:
         logger.debug("Using SafeSqlDriver with restrictions (RESTRICTED mode)")
-        # 30s timeout + max_rows keep agent queries from exhausting memory/context
-        return SafeSqlDriver(sql_driver=base_driver, timeout=30, max_rows=current_max_rows)
+        # Query timer + max_rows keep agent queries from exhausting memory/context
+        return SafeSqlDriver(sql_driver=base_driver, timeout=current_timeout, max_rows=current_max_rows)
     else:
         logger.debug("Using unrestricted SqlDriver (UNRESTRICTED mode)")
         return base_driver
@@ -894,13 +896,24 @@ async def main():
         default=1000,
         help="Max rows returned by execute_sql in restricted mode (default: 1000; use 0 for unlimited)",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=60,
+        help="Query timeout in seconds for restricted mode (default: 60)",
+    )
 
     args = parser.parse_args()
+    # nan/inf compare false against 0, so this also rejects non-finite values
+    if not (args.timeout > 0):
+        parser.error("--timeout must be greater than 0")
 
     # Store the access mode in the global variable
     global current_access_mode
     global current_max_rows
+    global current_timeout
     current_access_mode = AccessMode(args.access_mode)
+    current_timeout = args.timeout
     # 0 means unlimited; unrestricted mode never applies the cap
     if current_access_mode == AccessMode.RESTRICTED:
         current_max_rows = None if args.max_rows == 0 else args.max_rows

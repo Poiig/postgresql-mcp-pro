@@ -40,7 +40,7 @@ async def test_get_sql_driver_returns_correct_driver(access_mode, expected_drive
         # When in RESTRICTED mode, verify timeout is set
         if access_mode == AccessMode.RESTRICTED:
             assert isinstance(driver, SafeSqlDriver)
-            assert driver.timeout == 30
+            assert driver.timeout == 60
 
 
 @pytest.mark.asyncio
@@ -52,8 +52,21 @@ async def test_get_sql_driver_sets_timeout_in_restricted_mode(mock_db_connection
     ):
         driver = await get_sql_driver()
         assert isinstance(driver, SafeSqlDriver)
-        assert driver.timeout == 30
+        assert driver.timeout == 60
         assert hasattr(driver, "sql_driver")
+
+
+@pytest.mark.asyncio
+async def test_get_sql_driver_uses_configured_timeout(mock_db_connection):
+    """Restricted mode must honor the configured query timeout."""
+    with (
+        patch("postgres_mcp.server.current_access_mode", AccessMode.RESTRICTED),
+        patch("postgres_mcp.server.current_timeout", 90),
+        patch("postgres_mcp.server.db_connection", mock_db_connection),
+    ):
+        driver = await get_sql_driver()
+        assert isinstance(driver, SafeSqlDriver)
+        assert driver.timeout == 90
 
 
 @pytest.mark.asyncio
@@ -147,7 +160,48 @@ async def test_command_line_parsing_default_restricted():
                 pass
 
             assert postgres_mcp.server.current_access_mode == AccessMode.RESTRICTED
+            assert postgres_mcp.server.current_timeout == 60
 
     finally:
         sys.argv = original_argv
         asyncio.run = original_run
+
+
+@pytest.mark.asyncio
+async def test_command_line_parsing_timeout():
+    """--timeout must override the restricted-mode default."""
+    import sys
+
+    from postgres_mcp.server import main
+
+    original_argv = sys.argv
+    original_run = asyncio.run
+
+    try:
+        sys.argv = [
+            "postgres_mcp",
+            "postgresql://user:password@localhost/db",
+            "--timeout=90",
+        ]
+        asyncio.run = AsyncMock()
+
+        with (
+            patch("postgres_mcp.server.db_connection.pool_connect", AsyncMock()),
+            patch("postgres_mcp.server.mcp.run_stdio_async", AsyncMock()),
+            patch("postgres_mcp.server.shutdown", AsyncMock()),
+        ):
+            import postgres_mcp.server
+
+            try:
+                await main()
+            except Exception:
+                pass
+
+            assert postgres_mcp.server.current_timeout == 90
+
+    finally:
+        sys.argv = original_argv
+        asyncio.run = original_run
+        import postgres_mcp.server
+
+        postgres_mcp.server.current_timeout = 60

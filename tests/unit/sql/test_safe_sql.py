@@ -818,7 +818,7 @@ async def test_ts_stat_and_ts_rewrite_blocked(safe_driver):
 
 @pytest.mark.asyncio
 async def test_restricted_connection_failure_is_not_reported_as_query_timeout():
-    """Unreachable databases must surface as connection errors, not the 30s query timer."""
+    """Unreachable databases must surface as connection errors, not the query timer."""
     sql_driver = Mock(spec=SqlDriver)
     sql_driver.conn = Mock(spec=DbConnPool)
     sql_driver.conn.pool_connect = AsyncMock(side_effect=ValueError("Connection attempt failed: timeout expired"))

@@ -147,6 +147,16 @@ uv run postgresql-mcp-pro --transport=sse --sse-host=0.0.0.0 --sse-port=8000
 
 Prefer **streamable-http + `--stateless-http`** for new HTTP deployments.
 
+## Common flags
+
+Restricted mode times out each query after 60 seconds by default. Override with `--timeout`. Unrestricted mode does not apply this timer.
+
+```bash
+uvx postgresql-mcp-pro --access-mode=unrestricted
+uvx postgresql-mcp-pro --access-mode=restricted --max-rows=500
+uvx postgresql-mcp-pro --access-mode=restricted --timeout=120
+```
+
 ## Tools (selected)
 
 | Tool | Notes |

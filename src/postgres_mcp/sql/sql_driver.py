@@ -274,7 +274,7 @@ class DbConnPool:
             # cannot pin the role's connection limit. max_idle reaps unused
             # connections; reset drops session GUCs / HypoPG leftovers.
             conn_kwargs = dict(POOLED_CONNECTION_KWARGS)
-            # 10s: unreachable TCP must fail before restricted mode's 30s query timer labels it a slow query.
+            # 10s: unreachable TCP must fail before restricted mode's query timer labels it a slow query.
             if "connect_timeout" not in url:
                 conn_kwargs["connect_timeout"] = 10
             self.pool = AsyncConnectionPool(

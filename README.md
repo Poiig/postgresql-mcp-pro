@@ -198,9 +198,12 @@ uv run postgresql-mcp-pro --transport=sse --sse-host=0.0.0.0 --sse-port=8000
 
 ## 常用参数
 
+restricted 模式下单条查询默认 60 秒超时；`--timeout` 可改。`unrestricted` 不加这层限制。
+
 ```bash
 uvx postgresql-mcp-pro --access-mode=unrestricted
 uvx postgresql-mcp-pro --access-mode=restricted --max-rows=500
+uvx postgresql-mcp-pro --access-mode=restricted --timeout=120
 ```
 
 ---
