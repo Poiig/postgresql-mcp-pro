@@ -9,6 +9,7 @@ from pglast.ast import A_Expr
 from pglast.ast import ColumnRef
 from pglast.ast import JoinExpr
 from pglast.ast import Node
+from pglast.ast import RangeSubselect
 from pglast.ast import RangeVar
 from pglast.ast import SelectStmt
 from pglast.ast import SortBy
@@ -31,6 +32,8 @@ class TableAliasVisitor(Visitor):
         super().__init__()  # Initialize the base Visitor class
         self.aliases: dict[str, str] = {}
         self.tables: set[str] = set()
+        # Subquery aliases are not real tables; indexing them makes HypoPG fail with "relation does not exist".
+        self.subquery_aliases: set[str] = set()
 
     def __call__(self, node):
         super().__call__(node)
@@ -43,6 +46,14 @@ class TableAliasVisitor(Visitor):
                 self.tables.add(node.relname)
             if node.alias and node.alias.aliasname is not None:
                 self.aliases[node.alias.aliasname] = str(node.relname)
+
+    def visit_RangeSubselect(self, ancestors: list[Node], node: Node) -> None:  # noqa: N802
+        """Record subquery aliases and keep walking the inner SELECT."""
+        if isinstance(node, RangeSubselect):
+            if node.alias and node.alias.aliasname is not None:
+                self.subquery_aliases.add(node.alias.aliasname)
+            if node.subquery is not None:
+                self(node.subquery)
 
     def visit_JoinExpr(self, ancestors: list[Node], node: Node) -> None:  # noqa: N802
         """Visit both sides of JOIN expressions."""
@@ -61,7 +72,7 @@ class ColumnCollector(Visitor):
 
     def __init__(self) -> None:
         super().__init__()
-        self.context_stack = []  # Stack of (tables, aliases) for each scope
+        self.context_stack = []  # Stack of (tables, aliases, subquery_aliases) for each scope
         self.columns = {}  # Collected columns, keyed by table
         self.target_list = None
         self.inside_select = False
@@ -86,9 +97,10 @@ class ColumnCollector(Visitor):
                     alias_visitor(from_item)
             scope_tables = alias_visitor.tables
             scope_aliases = alias_visitor.aliases
+            scope_subquery_aliases = alias_visitor.subquery_aliases
 
             # Push new context for this scope
-            self.context_stack.append((scope_tables, scope_aliases))
+            self.context_stack.append((scope_tables, scope_aliases, scope_subquery_aliases))
 
             # First pass: collect column aliases from targetList
             if hasattr(node, "targetList") and node.targetList:
@@ -188,10 +200,13 @@ class ColumnCollector(Visitor):
                 return
 
             # Use current scope's tables and aliases
-            current_tables, current_aliases = self.context_stack[-1] if self.context_stack else ({}, {})
+            current_tables, current_aliases, current_subquery_aliases = self.context_stack[-1] if self.context_stack else ({}, {}, set())
 
             if len(fields) == 2:  # Qualified column (e.g., u.name)
                 table_or_alias, column = fields
+                # a.rowid on FROM (...) a is a subquery output, not a base-table column.
+                if table_or_alias in current_subquery_aliases:
+                    return
                 table = current_aliases.get(table_or_alias, table_or_alias)
                 if table not in self.columns:
                     self.columns[table] = set()
@@ -229,7 +244,7 @@ class ColumnCollector(Visitor):
                 if isinstance(node.lexpr, SelectStmt):
                     alias_visitor = TableAliasVisitor()
                     alias_visitor(node.lexpr)
-                    self.context_stack.append((alias_visitor.tables, alias_visitor.aliases))
+                    self.context_stack.append((alias_visitor.tables, alias_visitor.aliases, alias_visitor.subquery_aliases))
                     self(node.lexpr)
                     self.context_stack.pop()
 
@@ -238,7 +253,7 @@ class ColumnCollector(Visitor):
                 if isinstance(node.rexpr, SelectStmt):
                     alias_visitor = TableAliasVisitor()
                     alias_visitor(node.rexpr)
-                    self.context_stack.append((alias_visitor.tables, alias_visitor.aliases))
+                    self.context_stack.append((alias_visitor.tables, alias_visitor.aliases, alias_visitor.subquery_aliases))
                     self(node.rexpr)
                     self.context_stack.pop()
                 else:
@@ -250,7 +265,7 @@ class ColumnCollector(Visitor):
                     # Process the subquery in the IN clause
                     alias_visitor = TableAliasVisitor()
                     alias_visitor(node.rexpr)
-                    self.context_stack.append((alias_visitor.tables, alias_visitor.aliases))
+                    self.context_stack.append((alias_visitor.tables, alias_visitor.aliases, alias_visitor.subquery_aliases))
                     self(node.rexpr)
                     self.context_stack.pop()
 
@@ -389,21 +404,31 @@ class SqlBindParams:
 
                 if clause_start == -1:
                     clause_start = max(0, param_position - 100)
+                # Function/IN/ANY parentheses sit between the column name and $n; keep the name in context.
+                if clause_start >= 0 and modified_query[clause_start] == "(":
+                    before_paren = modified_query[:clause_start].rstrip()
+                    if before_paren and (before_paren[-1].isalnum() or before_paren[-1] in '_)"'):
+                        clause_start = max(0, param_position - 100)
 
                 preceding_text = modified_query[clause_start : param_position + 2]
 
-                # Try to identify which column this parameter belongs to
-                column_info = self._identify_parameter_column(preceding_text, table_columns)
-                if column_info:
-                    table_name, column_name = column_info
-                    stats = await self._get_column_statistics(table_name, column_name)
-                    if stats:
-                        replacement = self._get_replacement_value(stats, preceding_text)
+                # ESCAPE takes a single character; LIKE dummies such as '%sample%' are rejected by PostgreSQL.
+                if re.search(r"\bescape\s*$", modified_query[max(0, match.start() - 16) : match.start()], re.IGNORECASE):
+                    replacement = "'!'"
+                else:
+                    # Try to identify which column this parameter belongs to
+                    column_info = self._identify_parameter_column(preceding_text, table_columns)
+                    if column_info:
+                        table_name, column_name = column_info
+                        stats = await self._get_column_statistics(table_name, column_name)
+                        if stats:
+                            replacement = self._get_replacement_value(stats, preceding_text)
+                        else:
+                            replacement = self._get_generic_replacement(preceding_text)
                     else:
                         replacement = self._get_generic_replacement(preceding_text)
-                else:
-                    replacement = self._get_generic_replacement(preceding_text)
 
+                replacement = self._array_literal_if_needed(modified_query, match.start(), replacement)
                 modified_query = modified_query[: match.start()] + replacement + modified_query[match.end() :]
 
             return modified_query
@@ -531,16 +556,21 @@ class SqlBindParams:
         # Look for patterns like "column_name = $1" or "column_name IN ($1)"
         for table, columns in table_columns.items():
             for column in columns:
-                # Various patterns to match column references
+                # pg_stat_statements often quotes identifiers: "formid" = $1
+                col = rf'"?{re.escape(column)}"?'
                 patterns = [
-                    rf"{column}\s*=\s*\$\d+",  # column = $1
-                    rf"{column}\s+in\s+\([^)]*\$\d+[^)]*\)",  # column in (...$1...)
-                    rf"{column}\s+like\s+\$\d+",  # column like $1
-                    rf"{column}\s*>\s*\$\d+",  # column > $1
-                    rf"{column}\s*<\s*\$\d+",  # column < $1
-                    rf"{column}\s*>=\s*\$\d+",  # column >= $1
-                    rf"{column}\s*<=\s*\$\d+",  # column <= $1
-                    rf"{column}\s+between\s+\$\d+\s+and\s+\$\d+",  # column between $1 and $2
+                    rf"{col}\s*=\s*\$\d+",  # column = $1
+                    rf"{col}\s*<>\s*\$\d+",  # column <> $1
+                    rf"{col}\s*!=\s*\$\d+",  # column != $1
+                    rf"{col}\s+in\s+\([^)]*\$\d+[^)]*\)",  # column in (...$1...)
+                    rf"{col}\s*=\s*any\s*\(\s*\$\d+",  # column = any($1)
+                    rf"{col}\s+(?:not\s+)?i?like\s+\$\d+",  # column like/ilike $1
+                    rf"{col}\s*>\s*\$\d+",  # column > $1
+                    rf"{col}\s*<\s*\$\d+",  # column < $1
+                    rf"{col}\s*>=\s*\$\d+",  # column >= $1
+                    rf"{col}\s*<=\s*\$\d+",  # column <= $1
+                    rf"{col}\s+between\s+\$\d+\s+and\s+\$\d+",  # column between $1 and $2
+                    rf"(?:lower|upper)\s*\(\s*{col}\s*\)\s*=\s*\$\d+",  # lower(column) = $1
                 ]
 
                 for pattern in patterns:
@@ -696,12 +726,25 @@ class SqlBindParams:
         elif data_type == "boolean":
             return "true"
 
+        # UUID rejects both integer dummies and 'sample_value'.
+        elif data_type == "uuid":
+            if common_vals:
+                return f"'{common_vals[0]}'"
+            return "'00000000-0000-0000-0000-000000000001'"
+
         # Default fallback
         return "'sample_value'"
 
     def _get_generic_replacement(self, context: str) -> str:
         """Provide a generic replacement when we can't determine the specific column type."""
         context = context.lower()
+
+        if re.search(r"\bescape\s*$", context):
+            return "'!'"
+
+        # lower()/upper() compare text; an integer dummy makes PostgreSQL raise "operator is not unique".
+        if "lower(" in context or "upper(" in context:
+            return "'sample_value'"
 
         # Try to guess based on context
         if any(date_word in context.split() for date_word in ["date", "timestamp", "time"]):
@@ -730,6 +773,9 @@ class SqlBindParams:
 
             # Replace string parameters
             modified_query = re.sub(r"like \$\d+", "like '%'", modified_query)
+            modified_query = re.sub(r"\bilike\s+\$\d+", "ilike '%'", modified_query, flags=re.IGNORECASE)
+            # ESCAPE $n must become a one-character literal before the leftover $n fallback.
+            modified_query = re.sub(r"\bescape\s+\$\d+", "escape '!'", modified_query, flags=re.IGNORECASE)
 
             # Context-aware replacements
             modified_query = re.sub(
@@ -753,15 +799,48 @@ class SqlBindParams:
             modified_query = re.sub(r"\$\d+ and (\d+)", r"1 and \1", modified_query)
             modified_query = re.sub(r">\s*\$\d+", "> 1", modified_query)
             modified_query = re.sub(r"<\s*\$\d+", "< 100", modified_query)
+            # Keep lower()/upper() comparisons as strings before the numeric equality fallback.
+            modified_query = re.sub(
+                r"((?:lower|upper)\s*\([^)]+\)\s*=\s*)\$\d+",
+                r"\1'sample_value'",
+                modified_query,
+                flags=re.IGNORECASE,
+            )
             modified_query = re.sub(r"=\s*\$\d+\b", "= 45", modified_query)
 
             # For any remaining parameters, use a generic replacement
             modified_query = re.sub(r"\$\d+", "'sample_value'", modified_query)
+            modified_query = self._replace_any_all_scalars_with_arrays(modified_query)
 
             return modified_query
         except Exception as e:
             logger.error(f"Error in generic parameter replacement: {e}", exc_info=True)
             return query
+
+    def _array_literal_if_needed(self, query: str, param_start: int, replacement: str) -> str:
+        """ANY/ALL need an array argument; a scalar replacement makes EXPLAIN fail."""
+        prefix = query[max(0, param_start - 24) : param_start]
+        if re.search(r"\b(?:any|all)\s*\(\s*$", prefix, re.IGNORECASE):
+            return self._to_array_literal(replacement)
+        return replacement
+
+    def _to_array_literal(self, replacement: str) -> str:
+        """Turn a scalar SQL literal into a one-element array literal."""
+        if replacement.startswith("{") or replacement.lower().startswith("array"):
+            return replacement
+        if replacement.startswith("'") and replacement.endswith("'"):
+            inner = replacement[1:-1].replace('"', '\\"')
+            return "'{\"" + inner + "\"}'"
+        return "'{" + replacement + "}'"
+
+    def _replace_any_all_scalars_with_arrays(self, query: str) -> str:
+        """Fix generic ANY/ALL replacements that were emitted as scalars."""
+        return re.sub(
+            r"\b((?:any|all)\s*\(\s*)('(?:[^']|'')*'|-?\d+(?:\.\d+)?)(\s*\))",
+            lambda m: m.group(1) + self._to_array_literal(m.group(2)) + ")",
+            query,
+            flags=re.IGNORECASE,
+        )
 
     def _context_replace(self, match, op: str):
         """Replace parameters based on column name context."""

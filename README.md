@@ -182,6 +182,10 @@ uv run postgresql-mcp-pro \
 
 客户端连 `http://<host>:8000/mcp`（以实际 MCP 客户端要求为准）。
 
+HTTP 传输没有认证。默认只接受 `localhost` / `127.0.0.1` / `[::1]` 的 Host 头；用其它主机名访问时加 `--allowed-hosts=mcp.example.com`。不要把端口裸绑到公网。
+
+restricted 模式会强制会话 `standard_conforming_strings=on` 且客户端编码为 UTF-8，避免校验器和服务器读到不同文本。
+
 ### SSE（兼容）
 
 ```bash
@@ -208,7 +212,7 @@ uvx postgresql-mcp-pro --access-mode=restricted --max-rows=500
 | `list_schemas` / `list_objects` / `get_object_details` | 浏览 schema |
 | `execute_sql` | 执行 SQL（restricted 下只读校验） |
 | `explain_query` | 执行计划 |
-| `analyze_db_health` / `analyze_query_indexes` / `analyze_workload_indexes` | 健康与索引 |
+| `analyze_db_health` / `analyze_query_indexes` / `analyze_workload_indexes` | 健康检查；索引候选用 DTA，最终建议由调用方 Agent 结合执行计划给出 |
 | `get_top_queries` | 慢查询（需 `pg_stat_statements`） |
 | `get_database_overview` / `list_relation_sizes` | 库总览 / 体积 |
 | `list_duplicate_indexes` / `list_index_usage` | 重复 / 冷索引 |

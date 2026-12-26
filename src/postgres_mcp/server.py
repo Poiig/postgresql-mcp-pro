@@ -21,6 +21,8 @@ from pydantic import validate_call
 
 from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
 
+from .allowed_hosts import host_check_settings
+from .allowed_hosts import parse_allowed_hosts
 from .artifacts import ErrorResult
 from .artifacts import ExplainPlanArtifact
 from .catalog_facts import facts_summary
@@ -30,8 +32,8 @@ from .database_health import DatabaseHealthTool
 from .database_health import HealthType
 from .explain import ExplainPlanTool
 from .index.index_opt_base import MAX_NUM_INDEX_TUNING_QUERIES
-from .index.llm_opt import LLMOptimizerTool
 from .index.presentation import TextPresentation
+from .network_exposure import exposure_warning
 from .ops_insights import OpsInsights
 from .sql import DbConnPool
 from .sql import SafeSqlDriver
@@ -466,7 +468,8 @@ async def execute_sql(
 
 
 @mcp.tool(
-    description="Analyze frequently executed queries in the database and recommend optimal indexes",
+    description="Analyze frequently executed queries and return candidate indexes. "
+    "The calling agent should review explain_query and schema, then present the final recommendation.",
     annotations=ToolAnnotations(
         title="Analyze Workload Indexes",
         readOnlyHint=True,
@@ -475,16 +478,11 @@ async def execute_sql(
 @validate_call
 async def analyze_workload_indexes(
     max_index_size_mb: int = Field(description="Max index size in MB", default=10000),
-    method: Literal["dta", "llm"] = Field(description="Method to use for analysis", default="dta"),
 ) -> ResponseType:
     """Analyze frequently executed queries in the database and recommend optimal indexes."""
     try:
         sql_driver = await get_sql_driver()
-        if method == "dta":
-            index_tuning = DatabaseTuningAdvisor(sql_driver)
-        else:
-            index_tuning = LLMOptimizerTool(sql_driver)
-        dta_tool = TextPresentation(sql_driver, index_tuning)
+        dta_tool = TextPresentation(sql_driver, DatabaseTuningAdvisor(sql_driver))
         result = await dta_tool.analyze_workload(max_index_size_mb=max_index_size_mb)
         return format_text_response(result)
     except Exception as e:
@@ -493,7 +491,8 @@ async def analyze_workload_indexes(
 
 
 @mcp.tool(
-    description="Analyze a list of (up to 10) SQL queries and recommend optimal indexes",
+    description="Analyze a list of (up to 10) SQL queries and return candidate indexes. "
+    "The calling agent should review explain_query and schema, then present the final recommendation.",
     annotations=ToolAnnotations(
         title="Analyze Query Indexes",
         readOnlyHint=True,
@@ -503,7 +502,6 @@ async def analyze_workload_indexes(
 async def analyze_query_indexes(
     queries: list[str] = Field(description="List of Query strings to analyze"),
     max_index_size_mb: int = Field(description="Max index size in MB", default=10000),
-    method: Literal["dta", "llm"] = Field(description="Method to use for analysis", default="dta"),
 ) -> ResponseType:
     """Analyze a list of SQL queries and recommend optimal indexes."""
     if len(queries) == 0:
@@ -513,11 +511,7 @@ async def analyze_query_indexes(
 
     try:
         sql_driver = await get_sql_driver()
-        if method == "dta":
-            index_tuning = DatabaseTuningAdvisor(sql_driver)
-        else:
-            index_tuning = LLMOptimizerTool(sql_driver)
-        dta_tool = TextPresentation(sql_driver, index_tuning)
+        dta_tool = TextPresentation(sql_driver, DatabaseTuningAdvisor(sql_driver))
         result = await dta_tool.analyze_queries(queries=queries, max_index_size_mb=max_index_size_mb)
         return format_text_response(result)
     except Exception as e:
@@ -880,6 +874,16 @@ async def main():
         help="Port for streamable HTTP server (default: 8000)",
     )
     parser.add_argument(
+        "--allowed-hosts",
+        type=parse_allowed_hosts,
+        action="extend",
+        metavar="HOSTS",
+        help="Comma-separated Host header values to accept on the sse and streamable-http transports, "
+        "in addition to localhost, 127.0.0.1 and [::1] with any port. NAME accepts NAME with or without "
+        "a port, NAME:PORT only that port, NAME:* any port. Requests with any other Host header get "
+        "HTTP 421. May be repeated.",
+    )
+    parser.add_argument(
         "--stateless-http",
         action="store_true",
         help="Recommended for streamable-http: no per-session server state (avoids memory growth when clients never DELETE)",
@@ -975,16 +979,22 @@ async def main():
     orphan_task = None
     try:
         if args.transport == "stdio":
+            if args.allowed_hosts is not None:
+                logger.warning("--allowed-hosts only applies to the sse and streamable-http transports; ignoring it")
             orphan_task = asyncio.ensure_future(exit_if_orphaned())
             await mcp.run_stdio_async()
         elif args.transport == "sse":
             mcp.settings.host = args.sse_host
             mcp.settings.port = args.sse_port
+            configure_host_check(args.allowed_hosts or [])
+            warn_if_exposed(args.transport)
             await mcp.run_sse_async()
         elif args.transport == "streamable-http":
             mcp.settings.host = args.streamable_http_host
             mcp.settings.port = args.streamable_http_port
             mcp.settings.stateless_http = args.stateless_http
+            configure_host_check(args.allowed_hosts or [])
+            warn_if_exposed(args.transport)
             await mcp.run_streamable_http_async()
     finally:
         # Clean exit: cancel watchdog and release the pool (orphan path os._exit).
@@ -999,6 +1009,25 @@ async def main():
             logger.info("Closed database connections")
         except Exception as e:
             logger.error(f"Error closing database connections: {e}")
+
+
+def configure_host_check(extra_hosts: list[str]) -> None:
+    """Install the Host header allowlist that the network transports read when they build their app."""
+    settings = host_check_settings(extra_hosts)
+    mcp.settings.transport_security = settings
+    logger.info(f"Accepting Host headers: {', '.join(settings.allowed_hosts)}")
+
+
+def warn_if_exposed(transport: str) -> None:
+    """Log a warning if the network transport is about to listen on a non-loopback address."""
+    warning = exposure_warning(
+        transport,
+        mcp.settings.host,
+        mcp.settings.port,
+        restricted=current_access_mode == AccessMode.RESTRICTED,
+    )
+    if warning:
+        logger.warning(warning)
 
 
 async def shutdown(sig=None):

@@ -42,6 +42,11 @@ def mock_connection():
         {"id": 1, "name": "test1"},
         {"id": 2, "name": "test2"},
     ]
+    # Restricted-mode execution fails closed unless the session reports these GUCs.
+    connection.info.parameter_status = MagicMock(
+        side_effect={"standard_conforming_strings": "on", "client_encoding": "UTF8", "server_encoding": "UTF8"}.get
+    )
+    connection.info.encoding = "utf-8"
 
     return connection, cursor
 
@@ -73,6 +78,11 @@ def mock_db_pool():
         {"id": 1, "name": "test1"},
         {"id": 2, "name": "test2"},
     ]
+    # Restricted-mode execution fails closed unless the session reports these GUCs.
+    connection.info.parameter_status = MagicMock(
+        side_effect={"standard_conforming_strings": "on", "client_encoding": "UTF8", "server_encoding": "UTF8"}.get
+    )
+    connection.info.encoding = "utf-8"
 
     # Create connection context manager
     conn_cm = AsyncContextManagerMock()

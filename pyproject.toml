@@ -12,7 +12,6 @@ dependencies = [
     "pglast>=7.20,<8",
     "attrs>=25.4.0",
     "psycopg-pool>=3.3.0",
-    "instructor>=1.14.4",
 ]
 license = "mit"
 license-files = ["LICENSE"]

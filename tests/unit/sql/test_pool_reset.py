@@ -11,6 +11,7 @@ from psycopg import sql
 
 from postgres_mcp.sql.sql_driver import DbConnPool
 from postgres_mcp.sql.sql_driver import SqlDriver
+from postgres_mcp.sql.sql_driver import configure_pooled_connection
 from postgres_mcp.sql.sql_driver import reset_pooled_connection
 
 DATABASE_URI = os.environ.get("DATABASE_URI")
@@ -50,6 +51,8 @@ def _mock_connection(*, hypopg_schema: str | None = "public") -> tuple[MagicMock
     conn = MagicMock()
     conn.autocommit = False
     conn.set_autocommit = AsyncMock()
+    conn.info.parameter_status = MagicMock(side_effect={"standard_conforming_strings": "on", "client_encoding": "UTF8"}.get)
+    conn.info.encoding = "utf-8"
     calls: list[object] = []
 
     async def execute(query: object, *args: Any, **kwargs: Any) -> AsyncMock:
@@ -85,6 +88,7 @@ async def test_pool_connect_wires_reset_callback():
         await db_pool.pool_connect()
 
     assert captured["kwargs"]["reset"] is reset_pooled_connection
+    assert captured["kwargs"]["configure"] is configure_pooled_connection
     await db_pool.close()
 
 
@@ -253,7 +257,8 @@ async def test_hypopg_state_does_not_leak_across_checkouts():
             pytest.skip("HypoPG is not installed")
 
         await driver.execute_query("SELECT hypopg_reset(); SELECT hypopg_create_index('CREATE INDEX ON pg_class (relname)')")  # type: ignore[arg-type]
-        after = await first_row(driver, "SELECT count(*) AS count FROM hypopg_list_indexes()")
+        # HypoPG 1.4.6 exposes hypopg_list_indexes as a view, not a set-returning function.
+        after = await first_row(driver, "SELECT count(*) AS count FROM hypopg_list_indexes")
         assert int(after["count"]) == 0
     finally:
         await pool.close()

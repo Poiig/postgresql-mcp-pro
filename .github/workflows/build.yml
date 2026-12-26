@@ -49,4 +49,7 @@ jobs:
         run: uv run pyright
 
       - name: Run Tests
+        env:
+          # Fast pair: one older and one current major; full 12–19 matrix is PG_TEST_VERSIONS unset locally.
+          PG_TEST_VERSIONS: "15,19"
         run: uv run pytest -v --log-cli-level=INFO

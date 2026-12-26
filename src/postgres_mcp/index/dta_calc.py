@@ -142,10 +142,19 @@ class DatabaseTuningAdvisor(IndexTuningBase):
             if kept_cols:
                 table_columns[tbl] = kept_cols
 
+        # Columns used in WHERE/JOIN/HAVING (not only in ORDER BY), per table. Candidates put these
+        # first so that columns used only for sorting trail the filter columns.
+        filter_columns: dict[str, set[str]] = {}
+        for _q, stmt, _ in workload:
+            for tbl, cols in ConditionColumnCollector(include_order_by=False)(stmt).items():
+                filter_columns.setdefault(tbl, set()).update(cols)
+
         candidates = []
-        for table, cols in table_columns.items():
-            # TODO: Optimize by prioritizing columns from filters/joins; current approach generates all combinations
-            col_list = list(cols)
+        for table, cols in sorted(table_columns.items()):
+            # A fixed column order (filter columns first, then by name) keeps candidates independent of
+            # the per-process hash seed; set iteration order used to decide it.
+            table_filter_columns = filter_columns.get(table, set())
+            col_list = sorted(cols, key=lambda c: (c not in table_filter_columns, c))
             for width in range(1, min(self.max_index_width, len(cols)) + 1):
                 for combo in combinations(col_list, width):
                     candidates.append(IndexRecommendation(table=table, columns=tuple(combo)))
@@ -159,6 +168,8 @@ class DatabaseTuningAdvisor(IndexTuningBase):
 
         # filter out long text columns
         condition_filtered = await self._filter_long_text_columns(condition_filtered1)
+        # Catalog views and leftover aliases are not HypoPG targets; one missing relation aborts the batch.
+        condition_filtered = await self._keep_candidates_on_base_tables(condition_filtered)
 
         self.dta_trace(f"Generated {len(candidates)} total candidates")
         self.dta_trace(f"Filtered to {len(filtered_candidates)} after removing existing indexes.")
@@ -243,7 +254,13 @@ class DatabaseTuningAdvisor(IndexTuningBase):
             best_objective = current_objective
             best_time_improvement = 0
 
-            for candidate in candidate_indexes:
+            # Iterate in a stable order: set order depends on the per-process hash seed, and the
+            # selection below must not depend on it.
+            for candidate in sorted(candidate_indexes, key=lambda c: c.definition):
+                # Wide CRM schemas can produce thousands of candidates; honor the anytime cutoff inside the scan.
+                if self._check_time():
+                    self.dta_trace("STOPPED SEARCH: Time limit reached")
+                    break
                 self.dta_trace(f"Evaluating candidate: {candidate_str([candidate])}")
                 # Calculate additional size from this index
                 index_size = await self._estimate_index_size(candidate.table, list(candidate.columns))
@@ -276,8 +293,17 @@ class DatabaseTuningAdvisor(IndexTuningBase):
                 # Calculate objective for this configuration
                 test_objective = math.log(test_time) + alpha * math.log(test_space)
 
-                # Select the index with the best time improvement that meets our threshold
-                if test_objective < best_objective and time_improvement > best_time_improvement:
+                # The objective must improve on the current configuration.
+                if test_objective >= current_objective:
+                    self.dta_trace(f"  - Skipping candidate: {candidate_str([candidate])} because it doesn't improve the objective")
+                    continue
+
+                # Select the index with the best time improvement that meets our threshold. Many
+                # candidates often tie on planner cost (e.g. extra trailing columns that do not change
+                # the plan); among those, prefer the lower objective, i.e. the smaller index.
+                if time_improvement > best_time_improvement or (
+                    best_index is not None and time_improvement == best_time_improvement and test_objective < best_objective
+                ):
                     self.dta_trace(f"  - Updating best candidate: {candidate_str([candidate])}")
                     best_index = candidate
                     best_time = test_time
@@ -289,7 +315,10 @@ class DatabaseTuningAdvisor(IndexTuningBase):
 
             # If no improvement or no valid candidates, stop
             if best_index is None:
-                self.dta_trace(f"STOPPED SEARCH: No indexes found with time improvement >= {min_time_improvement:.2%}")
+                if self._check_time():
+                    self.dta_trace("STOPPED SEARCH: Time limit reached")
+                else:
+                    self.dta_trace(f"STOPPED SEARCH: No indexes found with time improvement >= {min_time_improvement:.2%}")
                 break
 
             # Calculate improvements/changes
@@ -377,6 +406,29 @@ class DatabaseTuningAdvisor(IndexTuningBase):
                 filtered_candidates.append(candidate)
 
         return filtered_candidates
+
+    async def _keep_candidates_on_base_tables(self, candidates: list[IndexRecommendation]) -> list[IndexRecommendation]:
+        """Drop candidates whose target is not a real heap/partitioned table."""
+        if not candidates:
+            return []
+
+        tables = sorted({candidate.table for candidate in candidates})
+        tables_array = ",".join("'" + table.replace("'", "''") + "'" for table in tables)
+        result = await self.sql_driver.execute_query(
+            f"""
+            SELECT c.relname
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'p')
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+              AND c.relname IN ({tables_array})
+            """  # type: ignore
+        )
+        existing = {row.cells["relname"] for row in result} if result else set()
+        kept = [candidate for candidate in candidates if candidate.table in existing]
+        if len(kept) != len(candidates):
+            logger.debug(f"Dropped {len(candidates) - len(kept)} candidates that are not base tables")
+        return kept
 
     async def _filter_long_text_columns(self, candidates: list[IndexRecommendation], max_text_length: int = 100) -> list[IndexRecommendation]:
         """Filter out indexes that contain long text columns based on catalog information.
@@ -656,10 +708,11 @@ class ConditionColumnCollector(ColumnCollector):
     WHERE, JOIN, HAVING conditions, and properly resolves column aliases.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, include_order_by: bool = True) -> None:
         super().__init__()
         self.condition_columns = {}  # Specifically for columns in conditions
         self.in_condition = False  # Flag to track if we're inside a condition
+        self.include_order_by = include_order_by  # Whether ORDER BY columns count as condition columns
 
     def __call__(self, node):
         super().__call__(node)
@@ -684,7 +737,7 @@ class ConditionColumnCollector(ColumnCollector):
             aliases = alias_visitor.aliases
 
             # Store the context for this query
-            self.context_stack.append((tables, aliases))
+            self.context_stack.append((tables, aliases, alias_visitor.subquery_aliases))
 
             # First pass: collect column aliases from targetList
             if hasattr(node, "targetList") and node.targetList:
@@ -724,7 +777,7 @@ class ConditionColumnCollector(ColumnCollector):
                 self.in_condition = in_condition_cache
 
             # Process ORDER BY clause - also important for indexes
-            if hasattr(node, "sortClause") and node.sortClause:
+            if self.include_order_by and hasattr(node, "sortClause") and node.sortClause:
                 in_condition_cache = self.in_condition
                 self.in_condition = True
                 for sort_item in node.sortClause:
@@ -781,7 +834,7 @@ class ConditionColumnCollector(ColumnCollector):
             return
 
         # Get the current query context
-        tables, aliases = self.context_stack[-1]
+        tables, aliases, subquery_aliases = self.context_stack[-1]
 
         # Extract table and column names
         fields = [f.sval for f in node.fields if hasattr(f, "sval")] if node.fields else []
@@ -797,6 +850,9 @@ class ConditionColumnCollector(ColumnCollector):
 
         if len(fields) == 2:  # Table.column format
             table_or_alias, column = fields
+            # Subquery aliases are not base tables, so they cannot be index targets.
+            if table_or_alias in subquery_aliases:
+                return
             # Resolve alias to actual table
             table = aliases.get(table_or_alias, table_or_alias)
 

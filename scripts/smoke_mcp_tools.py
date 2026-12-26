@@ -154,9 +154,8 @@ async def main() -> int:
                 "analyze_query_indexes",
                 server.analyze_query_indexes,
                 {
-                    "queries": [f'SELECT * FROM "{table_name}" WHERE id IS NOT NULL LIMIT 10'],
+                    "queries": [f'SELECT * FROM "{table_name}" LIMIT 10'],
                     "max_index_size_mb": 1000,
-                    "method": "dta",
                 },
             )
         )
@@ -181,6 +180,9 @@ async def main() -> int:
                     ok = True
             elif name in ("list_qual_stats", "get_table_bloat") and ("extension" in lower or "not installed" in lower or "required" in lower):
                 ok = True  # soft-ok: extension missing is an expected gated response
+            elif name == "analyze_query_indexes":
+                payload = _parse_payload(text)
+                ok = not (isinstance(payload, dict) and payload.get("error"))
             else:
                 ok = "traceback" not in lower
             status = "OK" if ok else "FAIL"

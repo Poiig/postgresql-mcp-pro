@@ -10,6 +10,7 @@ from typing import Iterable
 
 from pglast import parse_sql
 from pglast.ast import SelectStmt
+from pglast.parser import ParseError
 
 from ..artifacts import calculate_improvement_multiple
 from ..explain import ExplainPlanTool
@@ -338,7 +339,13 @@ class IndexTuningBase(ABC):
             # Replace parameter placeholders with dummy values
             query_text = await self._sql_bind_params.replace_parameters(query_text)
 
-            parsed = parse_sql(query_text)
+            # pg_stat_statements may return '<insufficient privilege>' instead of SQL.
+            # pglast raises ParseError on that text, which would abort the whole workload.
+            try:
+                parsed = parse_sql(query_text)
+            except ParseError:
+                logger.debug(f"Skipping non-parseable query: {query_text[:50]}...")
+                continue
             if not parsed:
                 logger.debug(f"Skipping non-parseable query: {query_text[:50]}...")
                 continue
@@ -423,6 +430,7 @@ class IndexTuningBase(ABC):
         FROM pg_stat_statements
         WHERE calls >= {}
         AND total_exec_time/calls >= {}
+        AND query <> '<insufficient privilege>'
         ORDER BY total_exec_time DESC
         LIMIT {}
         """
@@ -486,7 +494,10 @@ class IndexTuningBase(ABC):
                     total_cost += cost * weight
                     valid_queries += 1
                 except Exception as e:
-                    raise ValueError(f"Error executing explain for query: {query_text}") from e
+                    # One rewritten pg_stat_statements query can still be invalid; skip it instead of aborting the workload.
+                    logger.debug(f"Skipping query after explain failure: {query_text[:80]}... ({e})")
+                    self.dta_trace(f"    + skipping query after explain failure: {query_text[:80]}")
+                    continue
 
             if valid_queries == 0:
                 self.dta_trace("    + no valid queries found for cost evaluation")

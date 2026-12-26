@@ -234,8 +234,12 @@ class ExplainPlanTool:
             return {"Plan": {"Total Cost": float("inf")}}
 
         except Exception as e:
-            logger.error(
-                f"Error getting explain plan for query: {query_text} with error: {e}",
-                exc_info=True,
-            )
+            # Workload DTA skips queries that fail after dummy-parameter rewrite; a traceback per query floods logs.
+            if dta is not None:
+                logger.debug(f"Error getting explain plan for query: {query_text} with error: {e}")
+            else:
+                logger.error(
+                    f"Error getting explain plan for query: {query_text} with error: {e}",
+                    exc_info=True,
+                )
             raise e

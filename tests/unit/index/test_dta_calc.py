@@ -4,6 +4,7 @@ from logging import getLogger
 from typing import Any
 from typing import Dict
 from typing import Set
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 from pglast import parse_sql
+from pglast.ast import SelectStmt
 
 from postgres_mcp.artifacts import ExplainPlanArtifact
 from postgres_mcp.index.dta_calc import ColumnCollector
@@ -117,6 +119,23 @@ async def test_extract_columns_from_join_query(create_dta):
 
 
 @pytest.mark.asyncio
+async def test_extract_columns_skips_subquery_alias(create_dta):
+    """A subquery alias is not a table, so a.rowid must not become an index target."""
+    query = """
+    SELECT * FROM (
+        SELECT ROW_NUMBER() OVER (PARTITION BY path ORDER BY createdon DESC) AS rowid, path
+        FROM staticresourcebase
+        WHERE clienttype = 1
+    ) a
+    WHERE a.rowid = 1
+    """
+    columns = create_dta._sql_bind_params.extract_columns(query)
+    assert "a" not in columns
+    assert "staticresourcebase" in columns
+    assert "clienttype" in columns["staticresourcebase"]
+
+
+@pytest.mark.asyncio
 async def test_generate_candidates(async_sql_driver, create_dta):
     """Test index candidate generation."""
     global responses
@@ -143,6 +162,8 @@ async def test_generate_candidates(async_sql_driver, create_dta):
     responses_index = 0
 
     async def mock_execute_query(query):
+        if "relkind" in query:
+            return [MockCell({"relname": "users"})]
         global responses_index
         responses_index += 1
         logger.info(
@@ -157,7 +178,7 @@ async def test_generate_candidates(async_sql_driver, create_dta):
     dta = create_dta
 
     q1 = "SELECT * FROM users WHERE name = 'Alice'"
-    queries = [(q1, parse_sql(q1)[0].stmt, 1.0)]
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
     candidates = await dta.generate_candidates(queries, set())
 
     assert any(c.table == "users" and c.columns == ("name",) for c in candidates)
@@ -211,6 +232,8 @@ async def test_analyze_workload(async_sql_driver, create_dta):
             return [MockCell({"rel_size": 100000})]
         elif "pg_stat_user_tables" in query:
             return [MockCell({"last_analyze": "2023-01-01"})]
+        elif "relkind" in query:
+            return [MockCell({"relname": "users"}), MockCell({"relname": "orders"})]
         return None  # Default response for unrecognized queries
 
     async_sql_driver.execute_query = AsyncMock(side_effect=mock_execute_query)
@@ -221,6 +244,20 @@ async def test_analyze_workload(async_sql_driver, create_dta):
 
     logger.debug(f"Recommendations: {session.recommendations}")
     assert any(r.table in {"users", "orders"} for r in session.recommendations)
+
+
+@pytest.mark.asyncio
+async def test_validate_skips_redacted_and_unparseable_queries(create_dta):
+    """Workload analysis must keep going when pg_stat_statements hides other roles' SQL."""
+    parsed = await create_dta._validate_and_parse_workload(
+        [
+            {"query": "<insufficient privilege>", "queryid": 1, "calls": 100, "avg_exec_time": 10.0},
+            {"query": "SELECT * FROM users WHERE id = 1", "queryid": 2, "calls": 80, "avg_exec_time": 8.0},
+            {"query": "NOT SQL", "queryid": 3, "calls": 70, "avg_exec_time": 7.0},
+        ]
+    )
+    assert len(parsed) == 1
+    assert "users" in parsed[0]["query"]
 
 
 @pytest.mark.asyncio
@@ -557,6 +594,8 @@ async def test_basic_workload_analysis(async_sql_driver):
     responses_index = 0
 
     async def mock_execute_query(query, *args, **kwargs):
+        if "relkind" in query:
+            return [MockCell({"relname": "users"}), MockCell({"relname": "orders"})]
         global responses_index
         responses_index += 1
         logger.info(
@@ -729,6 +768,61 @@ async def test_replace_parameters_multiple(create_dta):
 
 
 @pytest.mark.asyncio
+async def test_replace_parameters_any_uses_array_literal(create_dta):
+    """ANY($1) must become an array literal, otherwise EXPLAIN fails on real workloads."""
+    dta = create_dta
+    dta._sql_bind_params.extract_columns = MagicMock(return_value={})
+    result = await dta._sql_bind_params.replace_parameters("select * from metaattribute where lower(entitylogicalname) = any($1) and statecode<>$2")
+    assert "any('{" in result.lower()
+    assert "any('sample_value')" not in result.lower()
+
+
+@pytest.mark.asyncio
+async def test_replace_parameters_escape_uses_single_char(create_dta):
+    """ESCAPE $n must become one character; LIKE dummies make PostgreSQL reject the rewrite."""
+    dta = create_dta
+    dta._sql_bind_params.extract_columns = MagicMock(return_value={})
+    result = await dta._sql_bind_params.replace_parameters("select * from roleprivilegesbase where entityname ilike $1 escape $2")
+    assert "escape '!'" in result.lower()
+    assert "escape '%" not in result.lower()
+
+
+@pytest.mark.asyncio
+async def test_replace_parameters_quoted_uuid_and_boolean(create_dta):
+    """Quoted CRM columns must keep uuid/boolean types instead of integer or sample_value dummies."""
+    dta = create_dta
+    dta._sql_bind_params.extract_columns = MagicMock(return_value={"metaform": {"formid"}, "metaentity": {"ismanytomanyrelationship"}})
+
+    async def stats(table, column):
+        if column == "formid":
+            return {"data_type": "uuid", "common_vals": None, "histogram_bounds": None}
+        if column == "ismanytomanyrelationship":
+            return {"data_type": "boolean", "common_vals": None, "histogram_bounds": None}
+        return None
+
+    dta._sql_bind_params._get_column_statistics = AsyncMock(side_effect=stats)
+    uuid_sql = await dta._sql_bind_params.replace_parameters('select * from metaform where "formid" = $1')
+    bool_sql = await dta._sql_bind_params.replace_parameters('select * from metaentity as entity where "entity"."ismanytomanyrelationship" <> $1')
+    assert "00000000-0000-0000-0000-000000000001" in uuid_sql
+    assert "sample_value" not in uuid_sql
+    assert "<> true" in bool_sql.lower()
+
+
+@pytest.mark.asyncio
+async def test_replace_parameters_lower_uses_string(create_dta):
+    """lower(col)=$1 must stay a string literal; integer dummies make text = integer ambiguous."""
+    dta = create_dta
+    dta._sql_bind_params.extract_columns = MagicMock(return_value={"metaonetomanyrelationship": {"referencedentityname", "referencingentityname"}})
+    dta._sql_bind_params._get_column_statistics = AsyncMock(return_value=None)
+    result = await dta._sql_bind_params.replace_parameters(
+        "select * from metaonetomanyrelationship where (lower(referencedentityname)=$1 or lower(referencingentityname)=$2)"
+    )
+    compact = result.lower().replace(" ", "")
+    assert "lower(referencedentityname)='sample_value'" in compact
+    assert "lower(referencingentityname)='sample_value'" in compact
+
+
+@pytest.mark.asyncio
 async def test_replace_parameters_fallback(create_dta):
     """Test fallback behavior when column information is not available."""
     dta = create_dta
@@ -801,6 +895,14 @@ async def test_identify_parameter_column(create_dta):
     result = dta._sql_bind_params._identify_parameter_column(context, table_columns)
     assert result is None
 
+    # Quoted identifiers and inequality operators show up in pg_stat_statements text.
+    result = dta._sql_bind_params._identify_parameter_column('where "name" <> $1', table_columns)
+    assert result == ("users", "name")
+    result = dta._sql_bind_params._identify_parameter_column('where "email" ilike $1', table_columns)
+    assert result == ("users", "email")
+    result = dta._sql_bind_params._identify_parameter_column("where (lower(name)=$1", table_columns)
+    assert result == ("users", "name")
+
 
 @pytest.mark.asyncio
 async def test_get_replacement_value(create_dta):
@@ -838,6 +940,10 @@ async def test_get_replacement_value(create_dta):
     }
     result = dta._sql_bind_params._get_replacement_value(stats, "is_active = $1")
     assert result == "true"
+
+    stats = {"data_type": "uuid", "common_vals": None, "histogram_bounds": None}
+    result = dta._sql_bind_params._get_replacement_value(stats, "formid = $1")
+    assert result == "'00000000-0000-0000-0000-000000000001'"
 
 
 @pytest.mark.asyncio
@@ -975,7 +1081,7 @@ async def test_filter_candidates_by_query_conditions(async_sql_driver, create_dt
     # Create test queries
     q1 = "SELECT * FROM users WHERE name = 'Alice' AND age > 25"
     q2 = "SELECT * FROM orders WHERE status = 'pending' AND total > 100"
-    queries = [(q1, parse_sql(q1)[0].stmt, 1.0), (q2, parse_sql(q2)[0].stmt, 1.0)]
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0), (q2, cast(SelectStmt, parse_sql(q2)[0].stmt), 1.0)]
 
     # Create test candidates (some with columns not in conditions)
     candidates = [
@@ -1076,7 +1182,7 @@ async def test_enumerate_greedy_pareto_cost_benefit(async_sql_driver):
 
     # Create test queries
     q1 = "SELECT * FROM test_table WHERE col1 = 1"
-    queries = [(q1, parse_sql(q1)[0].stmt, 1.0)]
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
 
     # Create candidate indexes
     candidate_indexes = set()
@@ -1193,6 +1299,73 @@ async def test_enumerate_greedy_pareto_cost_benefit(async_sql_driver):
 
     # With 25% threshold, should include only the first 1 index
     assert len(final_indexes_higher_threshold) == 1
+
+
+@pytest.mark.asyncio
+async def test_enumerate_greedy_prefers_smallest_index_on_cost_tie(async_sql_driver):
+    """Candidates that tie on planner cost must resolve to the smallest index, not to set order.
+
+    Extra trailing columns often leave the plan cost unchanged; the advisor used to pick whichever
+    tied candidate the (hash-seed dependent) set iteration reached first.
+    """
+    dta = DatabaseTuningAdvisor(sql_driver=async_sql_driver, budget_mb=1000, max_runtime_seconds=120)
+    dta._check_time = MagicMock(return_value=False)  # type: ignore
+    dta.pareto_alpha = 2.0
+    dta.min_time_improvement = 0.05
+
+    narrow = IndexRecommendation(table="t", columns=("a",))
+    wide = [IndexRecommendation(table="t", columns=("a", f"pad{i}")) for i in range(8)]
+
+    async def mock_evaluate_cost(queries, config):
+        # Any configuration containing an index on leading column "a" costs the same.
+        return 700.0 if config else 1000.0
+
+    async def mock_index_size(table, columns):
+        return 1024 * 1024 * len(columns)
+
+    dta._evaluate_configuration_cost = AsyncMock(side_effect=mock_evaluate_cost)  # type: ignore
+    dta._estimate_index_size = AsyncMock(side_effect=mock_index_size)  # type: ignore
+    dta._get_table_size = AsyncMock(return_value=50 * 1024 * 1024)  # type: ignore
+
+    q1 = "SELECT * FROM t WHERE a = 1"
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
+    final_indexes, final_cost = await dta._enumerate_greedy(queries, set(), 1000.0, {narrow, *wide})  # type: ignore
+
+    assert final_indexes == {narrow}
+    assert final_cost == 700.0
+
+
+@pytest.mark.asyncio
+async def test_generate_candidates_puts_filter_columns_before_sort_columns(async_sql_driver, create_dta):
+    """Column order inside a candidate is fixed: filter columns first, ORDER BY-only columns last."""
+
+    async def mock_execute_query(query, *args, **kwargs):
+        if "information_schema.columns" in query:
+            return [
+                MockCell(
+                    {
+                        "table_name": "t",
+                        "column_name": col,
+                        "data_type": "integer",
+                        "character_maximum_length": None,
+                        "avg_width": 4,
+                        "potential_long_text": False,
+                    }
+                )
+                for col in ("a", "b")
+            ]
+        if "relkind" in query:
+            return [MockCell({"relname": "t"})]
+        return []
+
+    async_sql_driver.execute_query = AsyncMock(side_effect=mock_execute_query)
+    dta = create_dta
+    q1 = "SELECT * FROM t WHERE b = 1 ORDER BY a"
+    queries = [(q1, cast(SelectStmt, parse_sql(q1)[0].stmt), 1.0)]
+
+    candidates = await dta.generate_candidates(queries, set())
+
+    assert [c.columns for c in candidates] == [("b",), ("a",), ("b", "a")]
 
 
 def test_explain_plan_diff():

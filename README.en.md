@@ -135,6 +135,10 @@ docker run --rm -p 8000:8000 \
 
 Use `--stateless-http` so abandoned sessions do not grow server memory. Protect the endpoint (bind locally, reverse proxy, TLS, auth)—do not expose it publicly without controls.
 
+HTTP transports have no authentication. By default only `localhost` / `127.0.0.1` / `[::1]` Host headers are accepted; pass `--allowed-hosts=mcp.example.com` for any other name.
+
+Restricted mode forces `standard_conforming_strings=on` and a UTF-8 client encoding so the validator and the server read the same text.
+
 ### SSE (legacy)
 
 ```bash
@@ -150,7 +154,7 @@ Prefer **streamable-http + `--stateless-http`** for new HTTP deployments.
 | `list_schemas` / `list_objects` / `get_object_details` | Schema browsing |
 | `execute_sql` | SQL (read-only checks in restricted mode) |
 | `explain_query` | Plans |
-| `analyze_db_health` / `analyze_query_indexes` / `analyze_workload_indexes` | Health / indexes |
+| `analyze_db_health` / `analyze_query_indexes` / `analyze_workload_indexes` | Health checks; DTA index candidates, final advice from the calling agent |
 | `get_top_queries` | Needs `pg_stat_statements` |
 | `get_database_overview` / `list_relation_sizes` | Overview / sizes |
 | `list_duplicate_indexes` / `list_index_usage` | Dup / cold indexes |

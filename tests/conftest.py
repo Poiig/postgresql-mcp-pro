@@ -4,6 +4,7 @@ from typing import Generator
 import pytest
 from dotenv import load_dotenv
 from utils import create_postgres_container
+from utils import selected_postgres_versions
 
 from postgres_mcp.sql import reset_postgres_version_cache
 
@@ -17,7 +18,7 @@ def event_loop_policy():
     return asyncio.DefaultEventLoopPolicy()
 
 
-@pytest.fixture(scope="class", params=["postgres:12", "postgres:15", "postgres:16"])
+@pytest.fixture(scope="class", params=selected_postgres_versions())
 def test_postgres_connection_string(request) -> Generator[tuple[str, str], None, None]:
     yield from create_postgres_container(request.param)
 

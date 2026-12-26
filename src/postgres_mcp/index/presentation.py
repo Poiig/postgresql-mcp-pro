@@ -230,12 +230,17 @@ class TextPresentation:
         # Get before and after plans for each query
         if unique_queries and self.index_tuning:
             for query in unique_queries:
-                # Get plan with no indexes
-                before_plan = await self.index_tuning.get_explain_plan_with_indexes(query, frozenset())
+                try:
+                    # Get plan with no indexes
+                    before_plan = await self.index_tuning.get_explain_plan_with_indexes(query, frozenset())
 
-                # Get plan with all recommended indexes
-                index_configs = frozenset(IndexDefinition(rec.table, rec.columns, rec.using) for rec in session.recommendations)
-                after_plan = await self.index_tuning.get_explain_plan_with_indexes(query, index_configs)
+                    # Get plan with all recommended indexes
+                    index_configs = frozenset(IndexDefinition(rec.table, rec.columns, rec.using) for rec in session.recommendations)
+                    after_plan = await self.index_tuning.get_explain_plan_with_indexes(query, index_configs)
+                except Exception as e:
+                    # Dummy-parameter rewrites can still fail EXPLAIN; keep the recommendations instead of aborting.
+                    logger.debug(f"Skipping query impact after explain failure: {query[:80]}... ({e})")
+                    continue
 
                 # Extract costs from plans
                 base_cost = self.index_tuning.extract_cost_from_json_plan(before_plan)

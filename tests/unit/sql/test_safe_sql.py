@@ -499,6 +499,15 @@ async def test_like_patterns(safe_driver, mock_sql_driver, operator):
         mock_sql_driver.execute_query.assert_awaited_with("/* crystaldba */ " + query, params=None, force_readonly=True, max_rows=1000)
 
 
+@pytest.mark.parametrize("operator", ["LIKE", "ILIKE"])
+@pytest.mark.asyncio
+async def test_like_escape_is_allowed(safe_driver, mock_sql_driver, operator):
+    """LIKE ... ESCAPE is parsed as like_escape(); restricted mode must still accept a constant pattern."""
+    query = f"SELECT name FROM users WHERE name {operator} '%smith' ESCAPE '!'"
+    await safe_driver.execute_query(query)
+    mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True, max_rows=1000)
+
+
 @pytest.mark.asyncio
 async def test_datetime_functions(safe_driver, mock_sql_driver):
     """Test that date/time functions are allowed"""
@@ -786,3 +795,20 @@ async def test_from_clause_allowed_function_permitted(safe_driver, mock_sql_driv
     query = "SELECT * FROM unnest(ARRAY[1,2,3]) AS t"
     await safe_driver.execute_query(query)
     mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True, max_rows=1000)
+
+
+@pytest.mark.asyncio
+async def test_generate_series_allowed(safe_driver, mock_sql_driver):
+    """generate_series is a harmless set-returning function and must stay usable in FROM."""
+    query = "SELECT * FROM generate_series(1, 3) AS t"
+    await safe_driver.execute_query(query)
+    executed = [item.args[0] for item in mock_sql_driver.execute_query.await_args_list]
+    assert executed[-1] == "/* crystaldba */ " + query
+
+
+@pytest.mark.asyncio
+async def test_ts_stat_and_ts_rewrite_blocked(safe_driver):
+    """ts_stat/ts_rewrite execute query-text arguments that the validator never sees."""
+    for query in ("SELECT ts_stat('SELECT 1')", "SELECT ts_rewrite('a'::tsquery, 'SELECT 1')"):
+        with pytest.raises(ValueError, match="Error validating query"):
+            await safe_driver.execute_query(query)
